@@ -1,5 +1,5 @@
 import DOMPurify from 'dompurify';
-import { Marked } from 'marked';
+import { Marked, type TokensList } from 'marked';
 import type { MarkdownFileItem } from '../types';
 
 const MARKDOWN_EXTENSION_RE = /\.(md|markdown)$/i;
@@ -86,6 +86,21 @@ export function renderSafeMarkdownHtml(markdown: string): string {
     ],
     FORBID_ATTR: ['style'],
   });
+}
+
+let htmlEntityTextarea: HTMLTextAreaElement | null = null;
+
+export function decodeHtmlEntities(text: string): string {
+  if (!text.includes('&')) return text;
+  if (!htmlEntityTextarea) {
+    htmlEntityTextarea = document.createElement('textarea');
+  }
+  htmlEntityTextarea.innerHTML = text;
+  return htmlEntityTextarea.value;
+}
+
+export function tokenizeMarkdown(markdown: string): TokensList {
+  return markdownParser.lexer(markdown);
 }
 
 export function formatBytes(bytes: number): string {

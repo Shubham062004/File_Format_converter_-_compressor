@@ -1,50 +1,26 @@
-import html2pdf from 'html2pdf.js';
+import type { TokensList } from 'marked';
+import type { Content, Node, NodeQueries, TDocumentDefinitions } from 'pdfmake/interfaces';
 import type { ConversionProgress, MarkdownFileItem } from '../types';
-import { normalizePdfFilename, renderSafeMarkdownHtml } from './markdown';
+import { normalizePdfFilename, tokenizeMarkdown } from './markdown';
+import { ensurePdfFontsLoaded, PDF_BODY_FONT } from './pdfFonts';
+import {
+  collectImageSourcesFromTokens,
+  convertMarkdownTokensToPdfContent,
+  isSupportedImageSrc,
+  PDF_BODY_FONT_SIZE,
+  PDF_COLORS,
+  PDF_PAGE_MARGINS,
+  PDF_PAGE_SIZE,
+  type ResolvedImageMap,
+  type ResolvedPdfImage,
+} from './markdownToPdf';
 
-const PDF_MARGIN_MM: [number, number, number, number] = [16, 16, 16, 16];
-const IMAGE_LOAD_TIMEOUT_MS = 8000;
+const IMAGE_LOAD_TIMEOUT_MS = 6000;
+const IMAGE_CONCURRENCY = 6;
+const DIRECT_RASTER_DATA_URL_RE = /^data:image\/(png|jpe?g);base64,/i;
 
-interface PageSizeInfo {
-  k: number;
-  inner: {
-    width: number;
-    height: number;
-    ratio: number;
-  };
-}
-
-interface JsPdfDoc {
-  internal: {
-    getNumberOfPages: () => number;
-  };
-  addPage: () => JsPdfDoc;
-  addImage: (
-    imageData: string,
-    format: string,
-    x: number,
-    y: number,
-    width: number,
-    height: number
-  ) => JsPdfDoc;
-  setPage: (pageNumber: number) => JsPdfDoc;
-  link: (
-    x: number,
-    y: number,
-    w: number,
-    h: number,
-    options: { url: string }
-  ) => JsPdfDoc;
-  output: (type: 'blob') => Blob;
-}
-
-interface CollectedLink {
-  page: number;
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-  url: string;
+export interface PdfGenerationOptions {
+  includeFilenameHeading?: boolean;
 }
 
 export interface PdfGenerationResult {
@@ -60,261 +36,148 @@ function yieldToUi(): Promise<void> {
   });
 }
 
-function cleanupHtml2PdfOverlays(): void {
-  document.querySelectorAll('.html2pdf__overlay').forEach((overlay) => {
-    overlay.remove();
-  });
-}
+function loadSinglePdfImage(
+  src: string,
+  imageKey: string
+): Promise<ResolvedPdfImage> {
+  if (!isSupportedImageSrc(src)) {
+    return Promise.resolve({ ok: false });
+  }
 
-function replaceWithImageFallback(img: HTMLImageElement, src: string): void {
-  const fallback = document.createElement('div');
-  fallback.className = 'pdf-image-fallback';
-  const alt = img.getAttribute('alt')?.trim();
-  fallback.textContent = alt
-    ? `Image unavailable: ${alt}`
-    : src
-      ? `Image unavailable (${src})`
-      : 'Image unavailable';
-  img.replaceWith(fallback);
-}
+  return new Promise<ResolvedPdfImage>((resolve) => {
+    const img = new Image();
+    let settled = false;
 
-async function prepareSectionImages(sectionRoot: HTMLElement): Promise<void> {
-  const images = Array.from(sectionRoot.querySelectorAll('img'));
-  if (images.length === 0) return;
+    const finish = (result: ResolvedPdfImage) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      img.onload = null;
+      img.onerror = null;
+      resolve(result);
+    };
 
-  await Promise.all(
-    images.map(
-      (img) =>
-        new Promise<void>((resolve) => {
-          const src = img.getAttribute('src')?.trim() ?? '';
-          if (!src) {
-            replaceWithImageFallback(img, src);
-            resolve();
-            return;
-          }
+    const timer = window.setTimeout(() => {
+      finish({ ok: false });
+    }, IMAGE_LOAD_TIMEOUT_MS);
 
-          let settled = false;
-          const finish = (ok: boolean) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            img.onload = null;
-            img.onerror = null;
-            if (!ok) {
-              replaceWithImageFallback(img, src);
-            }
-            resolve();
-          };
-
-          const timer = window.setTimeout(() => {
-            finish(false);
-          }, IMAGE_LOAD_TIMEOUT_MS);
-
-          img.onload = () => finish(img.naturalWidth > 0);
-          img.onerror = () => finish(false);
-
-          if (/^https?:/i.test(src)) {
-            img.removeAttribute('src');
-            img.crossOrigin = 'anonymous';
-            img.src = src;
-          } else if (img.complete) {
-            finish(img.naturalWidth > 0);
-          }
-        })
-    )
-  );
-}
-
-function normalizeListsForRender(sectionRoot: HTMLElement): void {
-  sectionRoot.querySelectorAll('ul, ol').forEach((list) => {
-    const isOrdered = list.tagName === 'OL';
-    const startAttr = isOrdered ? Number(list.getAttribute('start') ?? '1') : 1;
-    const startNum = Number.isFinite(startAttr) ? startAttr : 1;
-    let index = 0;
-
-    Array.from(list.children).forEach((child) => {
-      if (child.tagName !== 'LI') return;
-      const li = child as HTMLLIElement;
-      const hasTaskCheckbox = Boolean(
-        li.querySelector(
-          ':scope > input[type="checkbox"], :scope > p:first-child > input[type="checkbox"]'
-        )
-      );
-
-      if (hasTaskCheckbox) {
-        li.classList.add('pdf-task-item');
-        index += 1;
+    img.onload = () => {
+      const width = img.naturalWidth;
+      const height = img.naturalHeight;
+      if (width <= 0 || height <= 0) {
+        finish({ ok: false });
         return;
       }
 
-      const marker = document.createElement('span');
-      marker.className = 'pdf-list-marker';
-      marker.setAttribute('aria-hidden', 'true');
-      marker.textContent = isOrdered ? `${startNum + index}.` : '•';
-      li.prepend(marker);
-      index += 1;
-    });
+      if (DIRECT_RASTER_DATA_URL_RE.test(src)) {
+        finish({
+          ok: true,
+          imageKey,
+          dataUrl: src,
+          width,
+          height,
+        });
+        return;
+      }
+
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          finish({ ok: false });
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        const pngDataUrl = canvas.toDataURL('image/png');
+        finish({
+          ok: true,
+          imageKey,
+          dataUrl: pngDataUrl,
+          width,
+          height,
+        });
+      } catch {
+        // Cross-origin image tainted the canvas or failed encoding; fall back to text box
+        finish({ ok: false });
+      }
+    };
+
+    img.onerror = () => finish({ ok: false });
+
+    if (/^https?:/i.test(src)) {
+      img.crossOrigin = 'anonymous';
+    }
+    img.src = src;
   });
 }
 
-function buildSectionElement(markdown: string): HTMLDivElement {
-  const wrapper = document.createElement('div');
-  wrapper.className = 'pdf-document';
+async function resolveAllImages(
+  sources: string[]
+): Promise<{ resolvedMap: ResolvedImageMap; imageDictionary: Record<string, string> }> {
+  const resolvedMap: ResolvedImageMap = new Map();
+  const imageDictionary: Record<string, string> = {};
 
-  const section = document.createElement('section');
-  section.className = 'pdf-section';
-  section.innerHTML = renderSafeMarkdownHtml(markdown);
-  normalizeListsForRender(section);
+  if (sources.length === 0) {
+    return { resolvedMap, imageDictionary };
+  }
 
-  wrapper.appendChild(section);
-  return wrapper;
-}
+  let cursor = 0;
+  const workerCount = Math.min(IMAGE_CONCURRENCY, sources.length);
 
-function collectLinksFromContainer(
-  container: HTMLElement,
-  pageSize: PageSizeInfo,
-  startPageOffset: number
-): CollectedLink[] {
-  const pxToUnit = (px: number) => (px * 72) / 96 / pageSize.k;
-  const containerRect = container.getBoundingClientRect();
-  const containerLeft = pxToUnit(containerRect.left);
-  const containerTop = pxToUnit(containerRect.top);
-  const links: CollectedLink[] = [];
-
-  container.querySelectorAll<HTMLAnchorElement>('a[href]').forEach((anchor) => {
-    const href = anchor.getAttribute('href')?.trim();
-    if (!href) return;
-
-    const rects = anchor.getClientRects();
-    for (let i = 0; i < rects.length; i++) {
-      const rect = rects[i];
-      if (rect.width <= 0 || rect.height <= 0) continue;
-
-      const leftUnit = pxToUnit(rect.left) - containerLeft;
-      const topUnit = pxToUnit(rect.top) - containerTop;
-      const relPage = Math.floor(topUnit / pageSize.inner.height) + 1;
-
-      links.push({
-        page: startPageOffset + relPage,
-        left: PDF_MARGIN_MM[1] + leftUnit,
-        top: PDF_MARGIN_MM[0] + (topUnit % pageSize.inner.height),
-        width: pxToUnit(rect.width),
-        height: pxToUnit(rect.height),
-        url: anchor.href,
-      });
+  const runWorker = async () => {
+    while (cursor < sources.length) {
+      const index = cursor;
+      cursor += 1;
+      const src = sources[index];
+      const imageKey = `md_img_${index}`;
+      const resolved = await loadSinglePdfImage(src, imageKey);
+      resolvedMap.set(src, resolved);
+      if (resolved.ok && resolved.dataUrl) {
+        imageDictionary[imageKey] = resolved.dataUrl;
+      }
     }
-  });
-
-  return links;
-}
-
-function appendCanvasPagesToPdf(
-  pdf: JsPdfDoc,
-  canvas: HTMLCanvasElement,
-  pageSize: PageSizeInfo,
-  links: CollectedLink[]
-): void {
-  if (canvas.width === 0 || canvas.height === 0) return;
-
-  const pxFullHeight = canvas.height;
-  const pxPageHeight = Math.max(
-    1,
-    Math.floor(canvas.width * pageSize.inner.ratio)
-  );
-  const nPages = Math.ceil(pxFullHeight / pxPageHeight);
-
-  const pageCanvas = document.createElement('canvas');
-  const pageCtx = pageCanvas.getContext('2d');
-  if (!pageCtx) {
-    throw new Error('Unable to acquire 2D canvas context for PDF slicing.');
-  }
-
-  pageCanvas.width = canvas.width;
-
-  for (let page = 0; page < nPages; page++) {
-    const isPartialLast =
-      page === nPages - 1 && pxFullHeight % pxPageHeight !== 0;
-    const sliceHeight = isPartialLast
-      ? pxFullHeight % pxPageHeight
-      : pxPageHeight;
-    const renderHeightMm = isPartialLast
-      ? (sliceHeight * pageSize.inner.width) / pageCanvas.width
-      : pageSize.inner.height;
-
-    pageCanvas.height = sliceHeight;
-    pageCtx.fillStyle = '#ffffff';
-    pageCtx.fillRect(0, 0, pageCanvas.width, sliceHeight);
-    pageCtx.drawImage(
-      canvas,
-      0,
-      page * pxPageHeight,
-      pageCanvas.width,
-      sliceHeight,
-      0,
-      0,
-      pageCanvas.width,
-      sliceHeight
-    );
-
-    pdf.addPage();
-    const imgData = pageCanvas.toDataURL('image/jpeg', 0.96);
-    pdf.addImage(
-      imgData,
-      'jpeg',
-      PDF_MARGIN_MM[1],
-      PDF_MARGIN_MM[0],
-      pageSize.inner.width,
-      renderHeightMm
-    );
-  }
-
-  const totalPages = pdf.internal.getNumberOfPages();
-  for (const link of links) {
-    if (link.page >= 1 && link.page <= totalPages) {
-      pdf.setPage(link.page);
-      pdf.link(link.left, link.top, link.width, link.height, {
-        url: link.url,
-      });
-    }
-  }
-  pdf.setPage(totalPages);
-}
-
-function createHtml2PdfOptions(filename: string) {
-  return {
-    margin: PDF_MARGIN_MM,
-    filename,
-    image: { type: 'jpeg' as const, quality: 0.96 },
-    enableLinks: true,
-    pagebreak: {
-      mode: ['css', 'legacy'],
-      avoid: ['pre', 'blockquote', 'tr', 'img', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'],
-    },
-    html2canvas: {
-      scale: 2,
-      useCORS: true,
-      allowTaint: false,
-      backgroundColor: '#ffffff',
-      logging: false,
-      onclone: (clonedDoc: Document) => {
-        clonedDoc.getElementById('root')?.remove();
-        clonedDoc.documentElement.style.backgroundColor = '#ffffff';
-        clonedDoc.body.style.backgroundColor = '#ffffff';
-        clonedDoc.body.style.color = '#111827';
-      },
-    },
-    jsPDF: {
-      unit: 'mm',
-      format: 'a4',
-      orientation: 'portrait' as const,
-    },
   };
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  return { resolvedMap, imageDictionary };
+}
+
+function shouldBreakBeforeHeading(currentNode: Node, nodeQueries: NodeQueries): boolean {
+  if (currentNode.headlineLevel === undefined) {
+    return false;
+  }
+
+  const prevNodes = nodeQueries
+    .getPreviousNodesOnPage()
+    .filter((node) => node.style !== 'headingRule');
+  if (prevNodes.length === 0) {
+    return false;
+  }
+
+  const followingNodes = nodeQueries
+    .getFollowingNodesOnPage()
+    .filter((node) => node.style !== 'headingRule');
+  const nextPageNodes = nodeQueries
+    .getNodesOnNextPage()
+    .filter((node) => node.style !== 'headingRule');
+
+  if (nextPageNodes.length === 0 || nextPageNodes[0].pageBreak === 'before') {
+    return false;
+  }
+
+  const hasBodyContentAfter = followingNodes.some(
+    (node) => node.headlineLevel === undefined
+  );
+  return !hasBodyContentAfter;
 }
 
 export async function generateCombinedPdf(
   files: MarkdownFileItem[],
   requestedFilename: string,
-  onProgress: (progress: ConversionProgress) => void
+  onProgress: (progress: ConversionProgress) => void,
+  options?: PdfGenerationOptions
 ): Promise<PdfGenerationResult> {
   if (files.length === 0) {
     throw new Error('Select at least one Markdown file before converting.');
@@ -330,81 +193,145 @@ export async function generateCombinedPdf(
   }
 
   const filename = normalizePdfFilename(requestedFilename);
-  const options = createHtml2PdfOptions(filename);
   const total = nonEmptyFiles.length;
-
-  let combinedPdf: JsPdfDoc | null = null;
+  const includeFilenameHeading = Boolean(options?.includeFilenameHeading);
 
   onProgress({
     phase: 'preparing',
     currentFile: 0,
     totalFiles: total,
-    label: 'Preparing Markdown sections...',
+    label: 'Loading PDF fonts and parsing Markdown...',
   });
   await yieldToUi();
 
-  try {
-    for (let i = 0; i < total; i++) {
-      const file = nonEmptyFiles[i];
+  const pdfMake = await ensurePdfFontsLoaded();
 
-      onProgress({
-        phase: 'rendering',
-        currentFile: i + 1,
-        totalFiles: total,
-        label: `Converting ${file.name} (${i + 1} of ${total})...`,
-      });
+  const tokenizedFiles: Array<{ file: MarkdownFileItem; tokens: TokensList }> = [];
+  const uniqueImageSources = new Set<string>();
+
+  for (let i = 0; i < total; i++) {
+    const file = nonEmptyFiles[i];
+    const tokens = tokenizeMarkdown(file.content);
+    tokenizedFiles.push({ file, tokens });
+
+    for (const src of collectImageSourcesFromTokens(tokens)) {
+      uniqueImageSources.add(src);
+    }
+
+    if ((i + 1) % 8 === 0) {
       await yieldToUi();
-
-      const sectionEl = buildSectionElement(file.content);
-      await prepareSectionImages(sectionEl);
-
-      const worker = html2pdf().set(options).from(sectionEl);
-
-      if (i === 0) {
-        const atPdf = worker.toPdf();
-        await atPdf;
-        combinedPdf = (await atPdf.get('pdf')) as JsPdfDoc;
-      } else if (combinedPdf) {
-        const startPageOffset = combinedPdf.internal.getNumberOfPages();
-        const atContainer = worker.toContainer();
-        await atContainer;
-
-        const container = (await atContainer.get('container')) as HTMLElement;
-        const pageSize = (await atContainer.get('pageSize')) as PageSizeInfo;
-        const links = collectLinksFromContainer(
-          container,
-          pageSize,
-          startPageOffset
-        );
-
-        const atCanvas = atContainer.toCanvas();
-        await atCanvas;
-        const canvas = (await atCanvas.get('canvas')) as HTMLCanvasElement;
-        appendCanvasPagesToPdf(combinedPdf, canvas, pageSize, links);
-      }
     }
+  }
 
-    if (!combinedPdf) {
-      throw new Error('PDF generation did not produce an output document.');
-    }
+  const imageSourceList = Array.from(uniqueImageSources);
+  if (imageSourceList.length > 0) {
+    onProgress({
+      phase: 'preparing',
+      currentFile: 0,
+      totalFiles: total,
+      label: `Resolving ${imageSourceList.length} embedded ${
+        imageSourceList.length === 1 ? 'image' : 'images'
+      }...`,
+    });
+    await yieldToUi();
+  }
 
-    const blob = combinedPdf.output('blob');
-    const pageCount = combinedPdf.internal.getNumberOfPages();
+  const { resolvedMap, imageDictionary } = await resolveAllImages(imageSourceList);
+
+  const combinedContent: Content[] = [];
+  let hasPriorContent = false;
+
+  for (let i = 0; i < total; i++) {
+    const { file, tokens } = tokenizedFiles[i];
 
     onProgress({
-      phase: 'done',
-      currentFile: total,
+      phase: 'rendering',
+      currentFile: i + 1,
       totalFiles: total,
-      label: `Combined PDF ready (${pageCount} ${pageCount === 1 ? 'page' : 'pages'}).`,
+      label: `Converting ${file.name} (${i + 1} of ${total})...`,
     });
 
-    return {
-      blob,
-      filename,
-      pageCount,
-      skippedEmptyCount,
-    };
-  } finally {
-    cleanupHtml2PdfOverlays();
+    const sectionBlocks = convertMarkdownTokensToPdfContent(tokens, resolvedMap, {
+      filename: file.name,
+      includeFilenameHeading,
+      startOnNewPage: hasPriorContent,
+    });
+
+    if (sectionBlocks.length > 0) {
+      combinedContent.push(...sectionBlocks);
+      hasPriorContent = true;
+    }
+
+    if ((i + 1) % 5 === 0 || i === total - 1) {
+      await yieldToUi();
+    }
   }
+
+  if (combinedContent.length === 0) {
+    throw new Error(
+      'No printable Markdown content was found in the selected files.'
+    );
+  }
+
+  onProgress({
+    phase: 'rendering',
+    currentFile: total,
+    totalFiles: total,
+    label: 'Generating text-based PDF...',
+  });
+  await yieldToUi();
+
+  let measuredPageCount = 0;
+
+  const docDefinition: TDocumentDefinitions = {
+    pageSize: PDF_PAGE_SIZE,
+    pageMargins: PDF_PAGE_MARGINS,
+    compress: true,
+    info: {
+      title: filename.replace(/\.pdf$/i, ''),
+      creator: 'Markdown to PDF',
+      producer: 'pdfmake',
+    },
+    defaultStyle: {
+      font: PDF_BODY_FONT,
+      fontSize: PDF_BODY_FONT_SIZE,
+      color: PDF_COLORS.textPrimary,
+      lineHeight: 1.4,
+    },
+    styles: {
+      headingRule: {},
+    },
+    images: imageDictionary,
+    content: combinedContent,
+    pageBreakBefore: shouldBreakBeforeHeading,
+    footer: (currentPage: number, pageCount: number) => {
+      measuredPageCount = pageCount;
+      return {
+        text: `Page ${currentPage} of ${pageCount}`,
+        alignment: 'center',
+        font: PDF_BODY_FONT,
+        fontSize: 8.5,
+        color: PDF_COLORS.textMuted,
+        margin: [PDF_PAGE_MARGINS[0], 12, PDF_PAGE_MARGINS[2], 0],
+      };
+    },
+  };
+
+  const createdPdf = pdfMake.createPdf(docDefinition);
+  const blob = await createdPdf.getBlob();
+  const pageCount = Math.max(1, measuredPageCount);
+
+  onProgress({
+    phase: 'done',
+    currentFile: total,
+    totalFiles: total,
+    label: `Combined PDF ready (${pageCount} ${pageCount === 1 ? 'page' : 'pages'}).`,
+  });
+
+  return {
+    blob,
+    filename,
+    pageCount,
+    skippedEmptyCount,
+  };
 }

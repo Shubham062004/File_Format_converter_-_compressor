@@ -36,6 +36,7 @@ export default function App() {
   const [files, setFiles] = useState<MarkdownFileItem[]>([]);
   const [previewFileId, setPreviewFileId] = useState<string | null>(null);
   const [outputFilename, setOutputFilename] = useState('combined-markdown.pdf');
+  const [includeFilenameHeading, setIncludeFilenameHeading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [progress, setProgress] = useState<ConversionProgress>(INITIAL_PROGRESS);
   const [generatedPdf, setGeneratedPdf] = useState<GeneratedPdf | null>(null);
@@ -125,7 +126,8 @@ export default function App() {
       const result = await generateCombinedPdf(
         files,
         outputFilename,
-        setProgress
+        setProgress,
+        { includeFilenameHeading }
       );
       const blobUrl = URL.createObjectURL(result.blob);
       setGeneratedPdf({
@@ -260,6 +262,25 @@ export default function App() {
                   )}
                 </button>
               </div>
+
+              <label
+                htmlFor="include-filename-heading"
+                className="mt-3 inline-flex cursor-pointer items-center gap-2 text-xs select-none"
+                style={{ color: 'var(--theme-text-secondary)' }}
+              >
+                <input
+                  id="include-filename-heading"
+                  type="checkbox"
+                  checked={includeFilenameHeading}
+                  disabled={isConverting}
+                  onChange={(event) => {
+                    setIncludeFilenameHeading(event.target.checked);
+                    invalidateGeneratedPdf();
+                  }}
+                  className="h-3.5 w-3.5 rounded accent-[var(--theme-accent)]"
+                />
+                <span>Include source filename as a section heading</span>
+              </label>
 
               {hasEmptyOnly && (
                 <p
